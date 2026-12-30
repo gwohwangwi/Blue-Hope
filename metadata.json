@@ -1,0 +1,6 @@
+{
+  "name": "Blue Hope Studio",
+  "description": "Hồ sơ tính cách chi tiết, chatbot nhắn tin nhập vai theo mốc thời gian và API tích hợp Gemini dựa trên truyện Namjin | Blue Hope? Sắc xanh hy vọng? (Hightgh Hoàng).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
