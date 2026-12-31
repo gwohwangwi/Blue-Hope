@@ -459,11 +459,12 @@ export default function App() {
   // all /api/bluehope/* endpoints on the same origin.
   if (!isStudioMode) {
     return (
-      <main className="w-full h-[100dvh] bg-black overflow-hidden">
+      <main className="w-full app-vh-fill bg-black overflow-hidden">
         <iframe
           ref={iframeRef}
           src="/blue_hope_locket.html"
           title="Blue Hope? Sắc xanh hy vọng?"
+          allow="camera; microphone; clipboard-write"
           className="block w-full h-full border-0 bg-black"
         />
       </main>

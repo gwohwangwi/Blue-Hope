@@ -23,16 +23,19 @@ import {
 import type { ChatRequestBody, TimelineId } from './src/shared/types.ts';
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT || 3000);
 const MODEL_NAME = 'gemini-3.5-flash-lite';
 
 app.use(express.json({ limit: '12mb' }));
 
-// CORS headers on /api/* so external apps can consume these endpoints directly
+// CORS headers on public /api/* routes (skip wildcard CORS on sensitive /api/dev/* routes)
 app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (!req.path.startsWith('/dev/')) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Author-Mode, X-Dev-Pin');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Author-Mode, X-Dev-Token');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
@@ -766,6 +769,34 @@ interface PurgedModerationNotice {
 
 const DEFAULT_PINNED_EMOJIS = ['💙', '😂', '🥰', '✨', '🌊'];
 
+interface CharacterProfileCustomSection {
+  label: string;
+  content: string;
+}
+
+interface CharacterProfileOverride {
+  fullName?: string;
+  bio?: string;
+  role?: string;
+  location?: string;
+  relationship?: string;
+  connections?: string;
+  firstChapter?: string;
+  background?: string;
+  personality?: string;
+  habits?: string;
+  tone?: string;
+  quotes?: string;
+  extraSections?: CharacterProfileCustomSection[];
+  updatedAt?: number;
+}
+
+interface DevAuthRecord {
+  salt: string;
+  hash: string;
+  updatedAt: number;
+}
+
 interface CommunityState {
   reactions: Record<string, Record<string, CommunityReactionEntry>>;
   publicPosts: CommunityPost[];
@@ -773,6 +804,54 @@ interface CommunityState {
   defaultEmojis: string[];
   homeCoverImage: string;
   homeCoverCaption: string;
+  deletedNotifIds: string[];
+  characterProfiles: Record<string, CharacterProfileOverride>;
+  devAuth?: DevAuthRecord | null;
+}
+
+const VALID_CHAR_PROFILE_IDS = new Set([
+  'jinie', 'joonie', 'jiho', 'heehee', 'suga', 'hopi', 'minnie', 'taetae', 'kookie',
+]);
+
+function sanitizeProfileText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  return raw.replace(/\r\n/g, '\n').trim().slice(0, maxLen);
+}
+
+function sanitizeCharacterProfile(raw: unknown): CharacterProfileOverride | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const out: CharacterProfileOverride = {};
+  const fields: Array<[keyof CharacterProfileOverride, number]> = [
+    ['fullName', 80],
+    ['bio', 160],
+    ['role', 80],
+    ['location', 80],
+    ['relationship', 100],
+    ['connections', 180],
+    ['firstChapter', 50],
+    ['background', 600],
+    ['personality', 500],
+    ['habits', 400],
+    ['tone', 300],
+    ['quotes', 500],
+  ];
+  for (const [key, maxLen] of fields) {
+    const v = sanitizeProfileText(obj[key], maxLen);
+    if (v !== undefined) (out as Record<string, unknown>)[key] = v;
+  }
+  if (Array.isArray(obj.extraSections)) {
+    out.extraSections = obj.extraSections
+      .filter((s): s is Record<string, unknown> => Boolean(s) && typeof s === 'object' && !Array.isArray(s))
+      .map((s) => ({
+        label: (typeof s.label === 'string' ? s.label.trim().slice(0, 50) : ''),
+        content: (typeof s.content === 'string' ? s.content.replace(/\r\n/g, '\n').trim().slice(0, 450) : ''),
+      }))
+      .filter((s) => s.label && s.content)
+      .slice(0, 8);
+  }
+  out.updatedAt = Date.now();
+  return out;
 }
 
 function sanitizeDefaultEmojis(raw: unknown): string[] | null {
@@ -790,6 +869,28 @@ function loadCommunityState(): CommunityState {
       const emojis = sanitizeDefaultEmojis(parsed?.defaultEmojis) || [...DEFAULT_PINNED_EMOJIS];
       const homeCoverImage = safeImageSrc(parsed?.homeCoverImage);
       const homeCoverCaption = typeof parsed?.homeCoverCaption === 'string' ? parsed.homeCoverCaption.trim().slice(0, 80) : '';
+      const deletedNotifIds = Array.isArray(parsed?.deletedNotifIds)
+        ? parsed.deletedNotifIds.filter((x): x is string => typeof x === 'string' && SAFE_ID_RE.test(x)).slice(-300)
+        : [];
+      const characterProfiles: Record<string, CharacterProfileOverride> = {};
+      if (parsed?.characterProfiles && typeof parsed.characterProfiles === 'object' && !Array.isArray(parsed.characterProfiles)) {
+        for (const [cid, val] of Object.entries(parsed.characterProfiles)) {
+          if (!VALID_CHAR_PROFILE_IDS.has(cid)) continue;
+          const clean = sanitizeCharacterProfile(val);
+          if (clean) characterProfiles[cid] = clean;
+        }
+      }
+      const devAuth = parsed?.devAuth
+        && typeof parsed.devAuth.salt === 'string'
+        && /^[a-f0-9]{16,64}$/i.test(parsed.devAuth.salt)
+        && typeof parsed.devAuth.hash === 'string'
+        && /^[a-f0-9]{64,256}$/i.test(parsed.devAuth.hash)
+        ? {
+            salt: parsed.devAuth.salt,
+            hash: parsed.devAuth.hash,
+            updatedAt: Number(parsed.devAuth.updatedAt) || 0,
+          }
+        : null;
       return {
         reactions: parsed && typeof parsed.reactions === 'object' && parsed.reactions ? parsed.reactions : {},
         publicPosts: Array.isArray(parsed?.publicPosts) ? parsed.publicPosts : [],
@@ -797,18 +898,31 @@ function loadCommunityState(): CommunityState {
         defaultEmojis: emojis,
         homeCoverImage,
         homeCoverCaption,
+        deletedNotifIds,
+        characterProfiles,
+        devAuth,
       };
     }
   } catch (err) {
     console.error('[locket] failed to load state:', err);
   }
-  return { reactions: {}, publicPosts: [], purgedNotices: [], defaultEmojis: [...DEFAULT_PINNED_EMOJIS], homeCoverImage: '', homeCoverCaption: '' };
+  return {
+    reactions: {},
+    publicPosts: [],
+    purgedNotices: [],
+    defaultEmojis: [...DEFAULT_PINNED_EMOJIS],
+    homeCoverImage: '',
+    homeCoverCaption: '',
+    deletedNotifIds: [],
+    characterProfiles: {},
+    devAuth: null,
+  };
 }
 
 const communityState: CommunityState = loadCommunityState();
 const locketSseClients = new Set<Response>();
 
-function saveCommunityState(): void {
+function saveCommunityState(): boolean {
   try {
     if (!fs.existsSync(LOCKET_DATA_DIR)) {
       fs.mkdirSync(LOCKET_DATA_DIR, { recursive: true });
@@ -816,8 +930,10 @@ function saveCommunityState(): void {
     const tmp = `${LOCKET_DATA_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(communityState), 'utf8');
     fs.renameSync(tmp, LOCKET_DATA_FILE);
+    return true;
   } catch (err) {
     console.error('[locket] failed to persist state:', err);
+    return false;
   }
 }
 
@@ -835,9 +951,9 @@ function broadcastLocketEvent(event: string, payload: unknown): void {
 function safeImageSrc(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2_500_000) return '';
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
-    return trimmed;
+  if (!trimmed || trimmed.length > 4_500_000) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '');
   }
   return safeHttpsUrl(trimmed);
 }
@@ -900,15 +1016,151 @@ function purgeExpiredModerationPosts(): string[] {
   return removedIds;
 }
 
-function isAuthorizedModerator(req: Request): boolean {
-  const envPin = process.env.AUTHOR_STUDIO_PIN;
-  if (envPin && envPin.trim()) {
-    const provided = String(req.headers['x-dev-pin'] || req.body?.pin || '').trim();
-    return provided === envPin.trim();
-  }
-  // When AUTHOR_STUDIO_PIN is unset in preview, require explicit Author Studio header
-  return String(req.headers['x-author-mode'] || '') === '1';
+// Separate salted scrypt digests (no plaintext passwords stored in source):
+// - INITIAL_DEV_AUTH_DIGEST: initial login password (overridden when changed via communityState.devAuth)
+// - IMMUTABLE_DEV_RECOVERY_DIGEST: fixed recovery code (never changed when login password is updated)
+const INITIAL_DEV_AUTH_DIGEST: DevAuthRecord = {
+  salt: '8290e85bf1a35ec90c29e540c9d3e534',
+  hash: 'f494d6e065394311b52d9680133c33d4af93a15e237e5b34b68c169b8cf088b9320b6af5b1a05e2bb52f60513e511595d744937cc56f39f722ae4991d3958992',
+  updatedAt: 0,
+};
+const IMMUTABLE_DEV_RECOVERY_DIGEST: DevAuthRecord = {
+  salt: '801bc9b38eb355e4b71d9c0b3cc42b27',
+  hash: '8499acbf14b4909e2d695a3c7432c5138be6ac9a61510618c35a5ba9fe9bb52c87961ce0999dfa2e8555b1e8cf6a1c99883f396d8bc2ddfe5b9eaadc5bb8ec32',
+  updatedAt: 0,
+};
+const DEV_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const DEV_RESET_TICKET_TTL_MS = 10 * 60 * 1000;
+const DEV_FAIL_WINDOW_MS = 60 * 1000;
+const DEV_MAX_FAILED_TRIES = 6;
+
+const devSessions = new Map<string, number>();
+const devResetTickets = new Map<string, number>();
+const devFailAttempts = new Map<string, number[]>();
+
+function getDevClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const first = Array.isArray(xff) ? xff[0] : String(xff || '');
+  return (first.split(',')[0].trim() || req.ip || req.socket?.remoteAddress || 'unknown');
 }
+
+function scryptHexAsync(password: string, salt: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey.toString('hex'));
+    });
+  });
+}
+
+async function hashDevPassword(password: string): Promise<DevAuthRecord> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await scryptHexAsync(password, salt);
+  return { salt, hash, updatedAt: Date.now() };
+}
+
+function timingSafeHexEqual(aHex: string, bHex: string): boolean {
+  const a = Buffer.from(aHex, 'hex');
+  const b = Buffer.from(bHex, 'hex');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function verifyAgainstDigest(candidate: unknown, record: DevAuthRecord): Promise<boolean> {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  try {
+    const derived = await scryptHexAsync(trimmed, record.salt);
+    return timingSafeHexEqual(derived, record.hash);
+  } catch {
+    return false;
+  }
+}
+
+async function verifyDevLoginPassword(candidate: unknown): Promise<boolean> {
+  const activeRecord = communityState.devAuth?.hash && communityState.devAuth?.salt
+    ? communityState.devAuth
+    : INITIAL_DEV_AUTH_DIGEST;
+  return verifyAgainstDigest(candidate, activeRecord);
+}
+
+async function verifyDevRecoveryCode(candidate: unknown): Promise<boolean> {
+  return verifyAgainstDigest(candidate, IMMUTABLE_DEV_RECOVERY_DIGEST);
+}
+
+function checkDevRateLimit(ip: string): { allowed: boolean; waitSec: number } {
+  const now = Date.now();
+  const recent = (devFailAttempts.get(ip) || []).filter((ts) => now - ts < DEV_FAIL_WINDOW_MS);
+  devFailAttempts.set(ip, recent);
+  if (recent.length >= DEV_MAX_FAILED_TRIES) {
+    const waitSec = Math.max(1, Math.ceil((DEV_FAIL_WINDOW_MS - (now - recent[0])) / 1000));
+    return { allowed: false, waitSec };
+  }
+  return { allowed: true, waitSec: 0 };
+}
+
+function recordDevFailure(ip: string): number {
+  const now = Date.now();
+  const recent = (devFailAttempts.get(ip) || []).filter((ts) => now - ts < DEV_FAIL_WINDOW_MS);
+  recent.push(now);
+  devFailAttempts.set(ip, recent);
+  return Math.max(0, DEV_MAX_FAILED_TRIES - recent.length);
+}
+
+function clearDevFailures(ip: string): void {
+  devFailAttempts.delete(ip);
+}
+
+function extractDevToken(req: Request): string {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return String(req.headers['x-dev-token'] || '').trim();
+}
+
+function createDevSessionToken(): string {
+  const now = Date.now();
+  for (const [tok, exp] of devSessions.entries()) {
+    if (now > exp) devSessions.delete(tok);
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  devSessions.set(token, now + DEV_SESSION_TTL_MS);
+  return token;
+}
+
+function hasValidDevSession(req: Request): boolean {
+  const tok = extractDevToken(req);
+  if (!tok || tok.length < 32) return false;
+  const exp = devSessions.get(tok);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    devSessions.delete(tok);
+    return false;
+  }
+  return true;
+}
+
+function isAuthorizedModerator(req: Request): boolean {
+  return hasValidDevSession(req);
+}
+
+const devAuthCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [tok, exp] of devSessions.entries()) {
+    if (now > exp) devSessions.delete(tok);
+  }
+  for (const [tkt, exp] of devResetTickets.entries()) {
+    if (now > exp) devResetTickets.delete(tkt);
+  }
+  for (const [ip, list] of devFailAttempts.entries()) {
+    const kept = list.filter((ts) => now - ts < DEV_FAIL_WINDOW_MS);
+    if (kept.length) devFailAttempts.set(ip, kept);
+    else devFailAttempts.delete(ip);
+  }
+}, 5 * 60_000);
+devAuthCleanupTimer.unref?.();
 
 purgeExpiredModerationPosts();
 const purgeTimer = setInterval(purgeExpiredModerationPosts, 15_000);
@@ -940,6 +1192,8 @@ app.get('/api/locket/stream', (_req, res) => {
     defaultEmojis: communityState.defaultEmojis,
     homeCoverImage: communityState.homeCoverImage,
     homeCoverCaption: communityState.homeCoverCaption,
+    deletedNotifIds: communityState.deletedNotifIds,
+    characterProfiles: communityState.characterProfiles,
     serverTime: Date.now(),
   })}\n\n`);
 
@@ -950,14 +1204,39 @@ app.get('/api/locket/stream', (_req, res) => {
 
 app.get('/api/locket/state', (_req, res) => {
   purgeExpiredModerationPosts();
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     reactions: communityState.reactions,
     publicPosts: communityState.publicPosts,
     defaultEmojis: communityState.defaultEmojis,
     homeCoverImage: communityState.homeCoverImage,
     homeCoverCaption: communityState.homeCoverCaption,
+    deletedNotifIds: communityState.deletedNotifIds,
+    characterProfiles: communityState.characterProfiles,
     serverTime: Date.now(),
   });
+});
+
+app.post('/api/locket/notifications/delete', (req, res) => {
+  if (!isAuthorizedModerator(req)) {
+    res.status(403).json({ error: 'Cần mở Chế độ Nhà phát triển để xóa thông báo.' });
+    return;
+  }
+  const notifId = typeof req.body?.notifId === 'string' ? req.body.notifId.trim() : '';
+  if (!SAFE_ID_RE.test(notifId)) {
+    res.status(400).json({ error: 'Mã thông báo không hợp lệ.' });
+    return;
+  }
+  if (!communityState.deletedNotifIds.includes(notifId)) {
+    communityState.deletedNotifIds.push(notifId);
+    if (communityState.deletedNotifIds.length > 300) {
+      communityState.deletedNotifIds = communityState.deletedNotifIds.slice(-300);
+    }
+    saveCommunityState();
+  }
+  const now = Date.now();
+  broadcastLocketEvent('notif_deleted', { notifId, serverTime: now });
+  res.json({ ok: true, notifId, serverTime: now });
 });
 
 app.post('/api/locket/default-emojis', (req, res) => {
@@ -971,7 +1250,10 @@ app.post('/api/locket/default-emojis', (req, res) => {
     return;
   }
   communityState.defaultEmojis = emojis;
-  saveCommunityState();
+  if (!saveCommunityState()) {
+    res.status(500).json({ error: 'Không thể ghi icon mặc định lên máy chủ.' });
+    return;
+  }
   const now = Date.now();
   broadcastLocketEvent('default_emojis_updated', { defaultEmojis: emojis, serverTime: now });
   res.json({ ok: true, defaultEmojis: emojis, serverTime: now });
@@ -991,7 +1273,10 @@ app.post('/api/locket/home-cover', (req, res) => {
   const caption = typeof req.body?.caption === 'string' ? req.body.caption.trim().slice(0, 80) : '';
   communityState.homeCoverImage = image;
   communityState.homeCoverCaption = image ? caption : '';
-  saveCommunityState();
+  if (!saveCommunityState()) {
+    res.status(500).json({ error: 'Không thể ghi ảnh khung chờ lên máy chủ.' });
+    return;
+  }
   const now = Date.now();
   broadcastLocketEvent('home_cover_updated', {
     homeCoverImage: communityState.homeCoverImage,
@@ -1004,6 +1289,42 @@ app.post('/api/locket/home-cover', (req, res) => {
     homeCoverCaption: communityState.homeCoverCaption,
     serverTime: now,
   });
+});
+
+app.post('/api/locket/character-profiles', (req, res) => {
+  if (!isAuthorizedModerator(req)) {
+    res.status(403).json({ error: 'Cần mở Chế độ Nhà phát triển để chỉnh sửa hồ sơ nhân vật.' });
+    return;
+  }
+  const charId = typeof req.body?.charId === 'string' ? req.body.charId.trim() : '';
+  if (!VALID_CHAR_PROFILE_IDS.has(charId)) {
+    res.status(400).json({ error: 'Mã nhân vật không hợp lệ.' });
+    return;
+  }
+  const reset = Boolean(req.body?.reset);
+  if (reset) {
+    delete communityState.characterProfiles[charId];
+  } else {
+    const profile = sanitizeCharacterProfile(req.body?.profile);
+    if (!profile) {
+      res.status(400).json({ error: 'Dữ liệu hồ sơ nhân vật không hợp lệ.' });
+      return;
+    }
+    communityState.characterProfiles[charId] = profile;
+  }
+  if (!saveCommunityState()) {
+    res.status(500).json({ error: 'Không thể lưu hồ sơ nhân vật lên máy chủ.' });
+    return;
+  }
+  const now = Date.now();
+  const savedProfile = reset ? null : communityState.characterProfiles[charId];
+  broadcastLocketEvent('character_profile_updated', {
+    charId,
+    profile: savedProfile,
+    reset,
+    serverTime: now,
+  });
+  res.json({ ok: true, charId, profile: savedProfile, reset, serverTime: now });
 });
 
 app.post('/api/locket/reactions', (req, res) => {
@@ -1363,6 +1684,189 @@ app.post('/api/auth/email/verify-code', (req: Request, res: Response) => {
   res.json({ ok: true, email, verified: true });
 });
 
+// ============================================================
+// Developer Studio Auth, Fixed Recovery (Mandatory Reset) & Safe Source Export
+// ============================================================
+const EXPORT_ALLOWED_EXTENSIONS = new Set(['.html', '.ts', '.tsx', '.js', '.jsx', '.css', '.json', '.md', '.example']);
+const EXPORT_ALLOW_ROOT_FILES = ['index.html', 'package.json', 'tsconfig.json', 'vite.config.ts', 'server.ts', 'metadata.json', '.env.example'];
+const EXPORT_ALLOW_DIRS = ['src', 'server'];
+const EXPORT_BLOCKED_SEGMENTS = new Set(['node_modules', 'dist', '.git', 'data', 'assets']);
+
+function collectSafeExportFiles(baseDir: string): Array<{ path: string; content: string }> {
+  const resolvedBase = path.resolve(baseDir);
+  const files: Array<{ path: string; content: string }> = [];
+  const addFile = (relPath: string) => {
+    const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const lowerBase = path.basename(cleanRel).toLowerCase();
+    // Always protect real runtime secrets (.env, .env.local, credentials), only allow placeholder .env.example
+    if (lowerBase !== '.env.example' && (lowerBase.startsWith('.env') || lowerBase.includes('secret') || lowerBase.includes('credential'))) return;
+    const abs = path.resolve(resolvedBase, cleanRel);
+    if (!abs.startsWith(resolvedBase + path.sep)) return;
+    if (!fs.existsSync(abs)) return;
+    const stat = fs.statSync(abs);
+    if (!stat.isFile() || stat.size > 1_200_000) return;
+    if (!EXPORT_ALLOWED_EXTENSIONS.has(path.extname(cleanRel).toLowerCase())) return;
+    files.push({ path: cleanRel, content: fs.readFileSync(abs, 'utf8') });
+  };
+  const walkDir = (relDir: string) => {
+    const absDir = path.resolve(resolvedBase, relDir);
+    if (!absDir.startsWith(resolvedBase + path.sep) || !fs.existsSync(absDir)) return;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (EXPORT_BLOCKED_SEGMENTS.has(entry.name) || entry.name.startsWith('.')) continue;
+      const nextRel = path.posix.join(relDir.replace(/\\/g, '/'), entry.name);
+      if (entry.isDirectory()) walkDir(nextRel);
+      else if (entry.isFile()) addFile(nextRel);
+    }
+  };
+  for (const rootFile of EXPORT_ALLOW_ROOT_FILES) addFile(rootFile);
+  addFile('public/blue_hope_locket.html');
+  for (const dir of EXPORT_ALLOW_DIRS) walkDir(dir);
+  return files;
+}
+
+app.post('/api/dev/auth/login', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const ip = getDevClientIp(req);
+  const limit = checkDevRateLimit(ip);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Nhập sai quá nhiều lần. Vui lòng thử lại sau ${limit.waitSec} giây.`,
+      retryAfterSec: limit.waitSec,
+    });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!(await verifyDevLoginPassword(password))) {
+    const triesLeft = recordDevFailure(ip);
+    res.status(401).json({
+      error: triesLeft > 0
+        ? `Mật khẩu không đúng (còn ${triesLeft} lần thử).`
+        : 'Nhập sai quá nhiều lần. Vui lòng chờ 60 giây rồi thử lại.',
+      triesLeft,
+    });
+    return;
+  }
+  clearDevFailures(ip);
+  const token = createDevSessionToken();
+  res.json({
+    ok: true,
+    token,
+    expiresInSec: Math.round(DEV_SESSION_TTL_MS / 1000),
+    passwordCustomized: Boolean(communityState.devAuth?.hash),
+  });
+});
+
+app.post('/api/dev/auth/logout', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const tok = extractDevToken(req);
+  if (tok) devSessions.delete(tok);
+  res.json({ ok: true });
+});
+
+app.post('/api/dev/auth/verify-recovery', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const ip = getDevClientIp(req);
+  const limit = checkDevRateLimit(ip);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Nhập sai quá nhiều lần. Vui lòng thử lại sau ${limit.waitSec} giây.`,
+      retryAfterSec: limit.waitSec,
+    });
+    return;
+  }
+  const recoveryCode = typeof req.body?.recoveryCode === 'string' ? req.body.recoveryCode : '';
+  if (!(await verifyDevRecoveryCode(recoveryCode))) {
+    const triesLeft = recordDevFailure(ip);
+    res.status(401).json({
+      error: triesLeft > 0
+        ? `Mã khôi phục không đúng (còn ${triesLeft} lần thử).`
+        : 'Nhập sai quá nhiều lần. Vui lòng chờ 60 giây rồi thử lại.',
+      triesLeft,
+    });
+    return;
+  }
+  clearDevFailures(ip);
+  const now = Date.now();
+  for (const [tkt, exp] of devResetTickets.entries()) {
+    if (now > exp) devResetTickets.delete(tkt);
+  }
+  const resetTicket = crypto.randomBytes(32).toString('hex');
+  devResetTickets.set(resetTicket, now + DEV_RESET_TICKET_TTL_MS);
+  res.json({ ok: true, resetTicket, expiresInSec: Math.round(DEV_RESET_TICKET_TTL_MS / 1000) });
+});
+
+app.post('/api/dev/auth/complete-reset', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const resetTicket = typeof req.body?.resetTicket === 'string' ? req.body.resetTicket.trim() : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+  const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword.trim() : '';
+
+  if (!resetTicket || resetTicket.length < 32) {
+    res.status(401).json({ error: 'Phiên khôi phục không hợp lệ. Vui lòng nhập lại mã khôi phục.' });
+    return;
+  }
+  const exp = devResetTickets.get(resetTicket);
+  if (!exp || Date.now() > exp) {
+    devResetTickets.delete(resetTicket);
+    res.status(401).json({ error: 'Phiên khôi phục đã hết hạn. Vui lòng nhập lại mã khôi phục.' });
+    return;
+  }
+  if (newPassword.length < 4 || newPassword.length > 64) {
+    res.status(400).json({ error: 'Mật khẩu mới cần từ 4 đến 64 ký tự.' });
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    res.status(400).json({ error: 'Mật khẩu nhập lại không khớp.' });
+    return;
+  }
+
+  // Consume single-use ticket, update ONLY login password (recovery digest stays untouched)
+  devResetTickets.delete(resetTicket);
+  communityState.devAuth = await hashDevPassword(newPassword);
+  if (!saveCommunityState()) {
+    res.status(500).json({ error: 'Không thể lưu mật khẩu mới lên máy chủ.' });
+    return;
+  }
+  devSessions.clear();
+  clearDevFailures(getDevClientIp(req));
+  const token = createDevSessionToken();
+  res.json({ ok: true, token, expiresInSec: Math.round(DEV_SESSION_TTL_MS / 1000) });
+});
+
+app.post('/api/dev/export-source', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!hasValidDevSession(req)) {
+    res.status(401).json({ error: 'Vui lòng mở khóa Chế độ Nhà phát triển trước khi xuất mã nguồn.' });
+    return;
+  }
+  const format = req.body?.format === 'html' ? 'html' : 'bundle';
+  const baseDir = path.resolve(process.cwd());
+  if (format === 'html') {
+    const htmlPath = path.resolve(baseDir, 'public', 'blue_hope_locket.html');
+    if (!htmlPath.startsWith(baseDir + path.sep) || !fs.existsSync(htmlPath)) {
+      res.status(404).json({ error: 'Không tìm thấy tệp giao diện HTML.' });
+      return;
+    }
+    const content = fs.readFileSync(htmlPath, 'utf8');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="blue-hope-locket.html"');
+    res.send(content);
+    return;
+  }
+
+  const files = collectSafeExportFiles(baseDir);
+  const bundle = {
+    app: 'Blue Hope Studio',
+    exportedAt: new Date().toISOString(),
+    fileCount: files.length,
+    note: 'Đã kèm tệp mẫu .env.example. Vì lý do bảo mật, các khóa bí mật thực tế (.env) và dữ liệu riêng tư (data/) không được xuất ra trình duyệt.',
+    files,
+  };
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="blue-hope-full-source.json"');
+  res.send(JSON.stringify(bundle, null, 2));
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -1376,8 +1880,15 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('blue_hope_locket.html') || filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          }
+        },
+      }));
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }
